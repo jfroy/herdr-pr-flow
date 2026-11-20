@@ -2,9 +2,10 @@
 // in the same panel. It only reads: nothing here writes to GitHub or sends to an agent.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, TextView, v_virtual_list, TextareaState, Textarea } from "gpui-base";
-import { agents, panes, spaces, focused, exec, run, theme, props, settings, shared, setShared, nextCommand, window as appWindow } from "herdr";
+import { agents, panes, spaces, focused, exec, run, theme, props, settings, shared, setShared, nextCommand, checking, window as appWindow } from "herdr";
 import { MERGE_METHODS, createGh, parseRemote, parseWorktrees, runIdFromUrl } from "./gh.js";
 import { createTracker } from "./tracker.js";
+import { createEvents } from "./events.js";
 import { translator, relative, effectiveLang } from "./i18n.js";
 import { facts, steps, openThreads, logTail, flowLine, flowRows, jobSteps, issueState, issueLabel, orgsOf, byOrg, reposOf, byRepo } from "./present.js";
 import { parseDiff, commentTarget, withComments } from "./diff.js";
@@ -16,6 +17,9 @@ const MOD = "pr-flow";
 const VIEW_KEY = "pr-flow.view";
 const LANG_KEY = "pr-flow.lang";
 const TICK_MS = 5000;
+// After a GitHub event, wait this long before reading the PR: the next listener attaches first, so
+// a change that lands while the PR is read still arrives as an event.
+const EVENT_SETTLE_MS = 2000;
 const FILES_FOLD_AT = 10; // more changed files than this start folded
 
 const icon = (name, size, color) => svg(`mods/${MOD}/${name}.svg`).size(size).flex_none().text_color(color);
@@ -100,10 +104,15 @@ export default class PrFlow extends View {
     }
 
     this.gh = createGh(exec);
+    // `events: false` turns GitHub events off; `herdr-app check` never starts listeners.
+    this.events = createEvents({ exec, enabled: p.events !== false && !checking() });
+    this.eventRefresh = new Set(); // urls with a refresh scheduled after an event
     this.tracker = createTracker({
       gh: this.gh,
+      isLive: (url) => this.events.live(url),
       settings: {
         pollMs: Math.max(10_000, Number(p.poll_seconds) * 1000 || 30_000),
+        eventPollMs: Math.max(60_000, Number(p.event_poll_seconds) * 1000 || 300_000),
         ciWaitMs: parseDuration(p.ci_wait, 120_000),
         aiChecks: (Array.isArray(p.ai_checks) ? p.ai_checks : []).map((x) => String(x).toLowerCase()),
         mine: p.mine === true,
@@ -253,7 +262,52 @@ export default class PrFlow extends View {
     cx.spawn(async (cx) => {
       try { await this.tracker.tick(agentList()); } finally { this.busy = false; }
       if (this.signature() !== before) { this.syncLog(cx); cx.notify(); }
+      this.listen(cx);
     });
+  }
+
+  // One `gh event listen` loop per open PR. Each event schedules a read of that PR; a quiet timeout
+  // just listens again. A failure ends the loop, and a later tick restarts it after its backoff.
+  listen(cx) {
+    for (const url of this.tracker.openUrls()) {
+      if (!this.events.wanted(url)) continue;
+      const wasLive = this.events.live(url);
+      cx.spawn(async (cx) => {
+        while (this.tracker.openUrls().includes(url)) {
+          const r = await this.events.listenOnce(url);
+          if (r.kind === "event") this.refreshSoon(url, cx);
+          else if (r.kind !== "timeout") break;
+          if (this.events.live(url) !== wasLive) cx.notify(); // the header's live dot
+        }
+        if (!this.tracker.openUrls().includes(url)) this.events.forget(url);
+        cx.notify();
+      });
+    }
+  }
+
+  refreshSoon(url, cx) {
+    if (this.eventRefresh.has(url)) return; // a burst of check suites: one read covers them
+    this.eventRefresh.add(url);
+    cx.timer.after(EVENT_SETTLE_MS, (cx) => {
+      this.eventRefresh.delete(url);
+      const before = this.signature();
+      cx.spawn(async (cx) => {
+        await this.tracker.refresh(url);
+        if (this.signature() !== before) { this.syncLog(cx); cx.notify(); }
+      });
+    });
+  }
+
+  // A dot in the header while open PRs update from GitHub events; a hollow one when GitHub refused them.
+  liveDot(t) {
+    const open = this.tracker.openUrls();
+    const live = open.length > 0 && open.every((url) => this.events.live(url));
+    const refused = this.events.refused();
+    if (!live && !refused) return null;
+    const dot = div().size(7).rounded(4).flex_none();
+    return h_flex().id("live").size(18).items_center().justify_center().flex_none()
+      .tooltip(this.t(live ? "live_on" : "live_refused"))
+      .child(live ? dot.bg(t.ansi2) : dot.border_1().border_color(t.dim));
   }
 
   refreshNow(cx) {
@@ -457,6 +511,7 @@ export default class PrFlow extends View {
       .child(div().font_semibold().child(tr("title")))
       .when(count > 0, (e) => e.child(div().px(6).rounded(5).bg(t.raised).text_size(11).text_color(t.muted).child(String(count))))
       .child(div().flex_1())
+      .when(Boolean(this.liveDot(t)), (e) => e.child(this.liveDot(t)))
       .when(Boolean(offer(this.update, VERSION)), (e) => e.child(h_flex().id("update").h(22).px(7).gap(5).flex_none().items_center().rounded(6).text_size(11.5).cursor_pointer()
         .text_color(t.accent).hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.settingsOpen = true; cx.notify(); })
         .child(div().size(6).rounded(3).bg(t.accent)).child(tr("update_pill", offer(this.update, VERSION).tag))))

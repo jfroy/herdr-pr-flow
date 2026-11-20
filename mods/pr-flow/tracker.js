@@ -13,12 +13,14 @@ const MERGED_KEEP_MS = 24 * 3_600_000;
 const CONCURRENCY = 4;
 const FLOW_POLL_MS = 15_000;
 const MINE_MS = 5 * 60_000;
+// A PR whose changes arrive as GitHub events (events.js) is still read this often, in case one is missed.
+const EVENT_POLL_MS = 5 * 60_000;
 
 function clean(pr) {
   return { ...pr, title: sanitize(pr.title), body: sanitize(pr.body) };
 }
 
-export function createTracker({ gh, remoteOf, worktreesOf = async () => [], store, settings, now = Date.now }) {
+export function createTracker({ gh, remoteOf, worktreesOf = async () => [], store, settings, now = Date.now, isLive = () => false }) {
   const tracked = store.load();
   const live = new Map(); // url -> { pr, threads, issues, fetchedAt, error }
   const flows = new Map(); // url -> { runs, jobs: { runId: { jobs, final } }, checkedAt }
@@ -214,7 +216,8 @@ export function createTracker({ gh, remoteOf, worktreesOf = async () => [], stor
       if (!data) return true;
       if (['MERGED', 'CLOSED'].includes(data.pr?.state)) return false;
       if (fresh.has(entry.url)) return true;
-      return now() - data.fetchedAt >= settings.pollMs * (agentFor(entry) ? 1 : SETTLED_FACTOR);
+      const every = isLive(entry.url) ? (settings.eventPollMs ?? EVENT_POLL_MS) : settings.pollMs * (agentFor(entry) ? 1 : SETTLED_FACTOR);
+      return now() - data.fetchedAt >= every;
     });
     await inBatches(due, (e) => refresh(e.url));
     const flowing = Object.values(tracked).filter((e) => !due.includes(e) && flowBusy(e.url) && now() - (flows.get(e.url)?.checkedAt ?? -Infinity) >= FLOW_POLL_MS);
@@ -247,6 +250,11 @@ export function createTracker({ gh, remoteOf, worktreesOf = async () => [], stor
     refresh,
     loadJobs,
     refreshAll: () => inBatches(Object.values(tracked), (e) => refresh(e.url)),
+    // PRs that can still change (not merged or closed), for event listeners.
+    openUrls: () => Object.values(tracked).map((e) => e.url).filter((url) => {
+      const state = live.get(url)?.pr?.state;
+      return !state || state === 'OPEN';
+    }),
     track,
     cards,
     lastError: () => lastError,
