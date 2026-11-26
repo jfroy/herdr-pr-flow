@@ -180,6 +180,13 @@ export function createTracker({ gh, remoteOf, worktreesOf = async () => [], stor
     return near.length === 1 ? near[0] : null;
   };
 
+  // Checks still running on the head, or a new head whose checks haven't shown up yet (ci_wait).
+  function ciRunning(entry, pr) {
+    const checks = pr?.statusCheckRollup ?? [];
+    if (!checks.length) return now() - (entry.headSeenAt ?? 0) < settings.ciWaitMs;
+    return checks.some((c) => (c.status && c.status !== 'COMPLETED') || ['PENDING', 'EXPECTED'].includes(c.state));
+  }
+
   async function inBatches(items, fn) {
     for (let i = 0; i < items.length; i += CONCURRENCY) await Promise.all(items.slice(i, i + CONCURRENCY).map(fn));
   }
@@ -216,7 +223,7 @@ export function createTracker({ gh, remoteOf, worktreesOf = async () => [], stor
       if (!data) return true;
       if (['MERGED', 'CLOSED'].includes(data.pr?.state)) return false;
       if (fresh.has(entry.url)) return true;
-      const every = isLive(entry.url) ? (settings.eventPollMs ?? EVENT_POLL_MS) : settings.pollMs * (agentFor(entry) ? 1 : SETTLED_FACTOR);
+      const every = isLive(entry.url, ciRunning(entry, data.pr)) ? (settings.eventPollMs ?? EVENT_POLL_MS) : settings.pollMs * (agentFor(entry) ? 1 : SETTLED_FACTOR);
       return now() - data.fetchedAt >= every;
     });
     await inBatches(due, (e) => refresh(e.url));

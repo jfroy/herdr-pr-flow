@@ -109,7 +109,8 @@ export default class PrFlow extends View {
     this.eventRefresh = new Set(); // urls with a refresh scheduled after an event
     this.tracker = createTracker({
       gh: this.gh,
-      isLive: (url) => this.events.live(url),
+      // Live PRs poll slowly, except while CI runs and GitHub doesn't send check-suite events.
+      isLive: (url, ciRunning) => this.events.live(url) && (!ciRunning || this.events.coversCi()),
       settings: {
         pollMs: Math.max(10_000, Number(p.poll_seconds) * 1000 || 30_000),
         eventPollMs: Math.max(60_000, Number(p.event_poll_seconds) * 1000 || 300_000),
@@ -276,7 +277,7 @@ export default class PrFlow extends View {
         while (this.tracker.openUrls().includes(url)) {
           const r = await this.events.listenOnce(url);
           if (r.kind === "event") this.refreshSoon(url, cx);
-          else if (r.kind !== "timeout") break;
+          else if (r.kind !== "timeout" && r.kind !== "unsupported") break;
           if (this.events.live(url) !== wasLive) cx.notify(); // the header's live dot
         }
         if (!this.tracker.openUrls().includes(url)) this.events.forget(url);
@@ -298,6 +299,11 @@ export default class PrFlow extends View {
     });
   }
 
+  liveTip(live) {
+    if (!live) return "live_refused";
+    return this.events.coversCi() ? "live_on" : "live_no_ci";
+  }
+
   // A dot in the header while open PRs update from GitHub events; a hollow one when GitHub refused them.
   liveDot(t) {
     const open = this.tracker.openUrls();
@@ -306,7 +312,7 @@ export default class PrFlow extends View {
     if (!live && !refused) return null;
     const dot = div().size(7).rounded(4).flex_none();
     return h_flex().id("live").size(18).items_center().justify_center().flex_none()
-      .tooltip(this.t(live ? "live_on" : "live_refused"))
+      .tooltip(this.t(this.liveTip(live)))
       .child(live ? dot.bg(t.ansi2) : dot.border_1().border_color(t.dim));
   }
 
